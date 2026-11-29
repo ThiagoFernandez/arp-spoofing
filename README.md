@@ -4,12 +4,9 @@ Herramienta educativa de **ARP cache poisoning** escrita en Python + Scapy.
 Envenena las tablas ARP de una víctima y su gateway para interponerse en el
 tráfico (Man-in-the-Middle), y **restaura** las tablas al terminar.
 
-Soporta **dos modos de envenenamiento**: por ARP reply (`is-at`, el clásico) y
-por ARP request (`who-has`). Ver [Dos modos](#dos-modos-de-envenenamiento).
-
 Forma parte de mi roadmap de aprendizaje en ciberseguridad (lab de ataques y
 defensa de Capa 2). El objetivo es *entender* el ataque para después construir
-su detección (DAI del lado del host).
+su detección (DAI del lado del host → ver el detector ARP del mismo lab).
 
 ---
 
@@ -25,11 +22,21 @@ responsabiliza por el mal uso. Si no tenés permiso, no lo corras.
 
 ## Qué hace
 
-- Asocia **tu MAC** con la IP del gateway (en la caché de la víctima) y con la
-  IP de la víctima (en la caché del gateway) → envenenamiento **bidireccional**.
-- Lo hace con uno de dos tipos de paquete, elegible con `--mode` (ver abajo).
+- Envenena de forma **bidireccional**: asocia **tu MAC** con la IP del gateway
+  (en la caché de la víctima) y con la IP de la víctima (en la caché del
+  gateway).
+- **Dos modos de envenenamiento** (`-m`):
+  - **Modo 1 — `who-has` (por defecto):** envenena con **ARP request (op=1)**.
+    Un request ya carga el par `psrc`/`hwsrc` del emisor, así que la víctima lo
+    cachea **sin que haga falta mandar ningún reply**. Esto se le escapa a un
+    detector que solo vigila los `is-at` (op=2).
+  - **Modo 2 — `is-at`:** el clásico, envenena con ARP reply (op=2) falso.
 - El reenvío del tráfico lo hace el **kernel** (`ip_forward=1`), no el script:
   la víctima no nota corte de conexión.
+- **Autodetecta tu MAC** a partir de la interfaz (`-i`): ya no hay nada
+  hardcodeado.
+- **Resuelve solo** la MAC de la víctima y del gateway con un `who-has` previo;
+  solo las pasás a mano (`-mv`/`-mg`) si querés saltearte esa resolución.
 - Al cortar (Ctrl+C o fin de `--duration`), **restaura** ambas tablas mandando
   los mapas IP↔MAC verdaderos varias veces, para dejar la red como estaba.
 - Valida que las IPs sean privadas (RFC1918), que las MACs tengan formato
@@ -37,45 +44,16 @@ responsabiliza por el mal uso. Si no tenés permiso, no lo corras.
 
 ## Cómo funciona (en una línea)
 
-ARP no autentica nada: un host cachea el par IP↔MAC de cualquier mensaje ARP que
-recibe. El ataque explota eso para que la víctima crea que *la IP del gateway
-está en tu MAC*. La IP nunca se toca; la mentira es la **MAC**.
-
-## Dos modos de envenenamiento
-
-El par envenenador (`psrc` = IP suplantada, `hwsrc` = tu MAC) viaja igual en los
-dos tipos de paquete. La diferencia es qué tipo de mensaje ARP lo lleva:
-
-| `--mode` | Paquete | Cómo se ve en la red | Nota |
-|---|---|---|---|
-| `2` | **ARP reply** (`is-at`, `op=2`) | una respuesta no solicitada | El clásico. Fácil de detectar: casi nadie manda replies sin que se los pidan |
-| `1` | **ARP request** (`who-has`, `op=1`) | una pregunta normal | **Por defecto.** Más sigiloso: un detector que solo vigila `is-at` no lo ve |
-
-**La clave del modo who-has:** un ARP request *también* carga el par del emisor
-(`psrc`/`hwsrc`), porque para que alguien te conteste tiene que saber quién sos.
-Cualquier host que recibe el request cachea ese par **aunque nunca mande un
-`is-at`**. Entonces un simple "¿quién tiene la IP de la víctima? — avisá al
-gateway (que está en mi MAC)" ya envenena, disfrazado de tráfico común.
-
-### Verificado en el lab (lab KVM, víctima Debian 13)
-
-Corriendo el modo 1 contra la víctima, mirando su caché con `ip neigh`:
-
-```
-ANTES:  10.10.10.1 → 52:54:00:38:93:7c   (gateway real)
-ataque: 10.10.10.1 → <MAC del atacante>  ← envenenado
-corte:  10.10.10.1 → 52:54:00:38:93:7c   (restaurado solo)
-```
-
-`tcpdump -e arp` en la víctima durante el ataque muestra **solo** `Request
-who-has ... tell <ip suplantada>`, ni un solo `is-at`. Con el gateway real vivo,
-la entrada oscila entre la MAC falsa y la real (la víctima lo resondea cuando la
-entrada pasa a DELAY); por eso el ataque se manda en loop (`--rate`).
+ARP no autentica nada: un host cree en el último par IP↔MAC que recibe (venga en
+un reply **o en un request**). El ataque explota eso para que la víctima crea
+que *la IP del gateway está en tu MAC*. La IP nunca se toca; la mentira es la
+**MAC**.
 
 ## Requisitos
 
 - Python 3
-- [Scapy](https://scapy.net/) → `pip install scapy`
+- [Scapy](https://scapy.net/) → `pip install scapy` (o el paquete del sistema,
+  ej. `python-scapy` en Arch/CachyOS)
 - Privilegios de **root** (abre un socket crudo de capa 2)
 - Forwarding del kernel activado en la máquina atacante:
 
@@ -86,56 +64,54 @@ sudo sysctl -w net.ipv4.ip_forward=1
 ## Uso
 
 ```bash
-sudo python3 main.py \
-  -i eth0 \
+# Mínimo: las MACs se resuelven solas, modo who-has por defecto
+sudo python3 main.py -i eth0 -iv 10.10.10.112/24 -ig 10.10.10.1/24
+
+# Con MACs a mano y modo is-at clásico, 3 segundos
+sudo python3 main.py -i eth0 \
   -iv 10.10.10.112/24 -mv 52:54:00:25:a8:30 \
   -ig 10.10.10.1/24   -mg 52:54:00:38:93:7c \
-  -m 1 -r 10
+  -m 2 -d 3
 ```
 
 ### Argumentos
 
-| Flag | Largo | Descripción | Default |
-|------|-------|-------------|---------|
+| Flag  | Largo        | Descripción | Default |
+|-------|--------------|-------------|---------|
 | `-i`  | `--iface`    | Interfaz de red a usar | *(requerido)* |
 | `-iv` | `--ivictima` | IP de la víctima en formato `x.x.x.x/máscara` | *(requerido)* |
-| `-mv` | `--mvictima` | MAC de la víctima | *(requerido)* |
+| `-mv` | `--mvictima` | MAC de la víctima | *auto (who-has)* |
 | `-ig` | `--igateway` | IP del gateway en formato `x.x.x.x/máscara` | *(requerido)* |
-| `-mg` | `--mgateway` | MAC del gateway | *(requerido)* |
-| `-m`  | `--mode`     | `1` = who-has (request) · `2` = is-at (reply) | `1` |
+| `-mg` | `--mgateway` | MAC del gateway | *auto (who-has)* |
 | `-r`  | `--rate`     | Paquetes por segundo | `10` |
 | `-d`  | `--duration` | Duración en segundos (`0` = infinito hasta Ctrl+C) | `0` |
+| `-m`  | `--mode`     | `1` = who-has (op=1) · `2` = is-at (op=2) | `1` |
 
-## Verificar el ataque
+## Verificar el MITM
 
-Con el ataque corriendo, en la **víctima**:
-
-```bash
-ip neigh show <ip del gateway>   # la MAC del gateway debería ser la tuya
-# (o 'arp -a' en sistemas más viejos)
-```
-
-Para ver que el MITM reenvía de verdad, en el **atacante**:
+Con el ataque corriendo:
 
 ```bash
+# En la víctima: la MAC del gateway debería ser la del atacante
+ip neigh        # (o arp -a)
+
+# En el atacante: el tráfico víctima↔gateway pasa por vos
 sudo tcpdump -i eth0 icmp
 ```
 
-Cada paquete ICMP aparece **dos veces** (al llegar y al reenviarlo el kernel):
-esa duplicación es la firma del relay. ⚠️ Requiere que `MI_MAC` sea la MAC real
-de la interfaz atacante (ver Limitaciones); si no, la víctima manda a una MAC
-inexistente y el tráfico se pierde en vez de pasar por vos.
+Cada paquete ICMP aparece **dos veces** en el atacante: una al llegar y otra al
+reenviarlo el kernel. Esa duplicación es la firma del relay funcionando.
 
-Al cortar, la caché de la víctima vuelve a la MAC real del gateway **sin
-intervención manual** (restauración automática).
+En modo 1, un `sudo tcpdump -e arp` en la víctima muestra **solo `who-has`,
+cero `is-at`** — y aun así la caché se envenena: esa es la gracia del modo.
+
+Al cortar con Ctrl+C, `ip neigh` en la víctima vuelve a mostrar la MAC real del
+gateway **sin intervención manual** (restauración automática).
 
 ## Limitaciones y mejoras pendientes
 
-- **La MAC del atacante (`MI_MAC`) está hardcodeada** como constante. Si recreás
-  las VMs del lab, cambia y hay que actualizarla a mano. Lo prolijo sería
-  detectar la MAC propia de la interfaz. Las MACs de víctima y gateway sí se
-  pasan por argumento (`-mv`/`-mg`).
-- Los dos modos duplican el bucle de envío/restauración; solo cambia el paquete.
-  Se puede unificar armando los paquetes según el modo antes del loop.
+- `get_mac_by_ip` asume que el target **responde**: si está caído o filtrado, la
+  lista de respuestas viene vacía (pendiente: devolver un error claro en vez de
+  romper).
 - No recalcula nada si la red cambia en caliente.
 - Pensado para IPv4 y redes privadas; no cubre IPv6 (NDP spoofing es otro tema).
